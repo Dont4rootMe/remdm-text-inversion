@@ -94,4 +94,12 @@ class ExponentialMovingAverage:
   def load_state_dict(self, state_dict):
     self.decay = state_dict['decay']
     self.num_updates = state_dict['num_updates']
-    self.shadow_params = state_dict['shadow_params']
+    # self.shadow_params = state_dict['shadow_params']
+    index_self_shadow_params = 0
+    torch.save(self.shadow_params, '/mnt/virtual_ai0001071-01239_SR006-nfs2/afedorov/projects/remdm-text-inversion/real_shadows.pt')
+    for new_shadow_param in state_dict['shadow_params']:
+      # while shapes are not the same move the index forward
+      while self.shadow_params[index_self_shadow_params].shape != new_shadow_param.shape:
+        index_self_shadow_params += 1
+      self.shadow_params[index_self_shadow_params] = new_shadow_param
+      index_self_shadow_params += 1

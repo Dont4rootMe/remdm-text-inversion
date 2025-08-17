@@ -1,0 +1,17 @@
+CUDA_VISIBLE_DEVICES=5,6 python main.py \
+  model=small \
+  data=openwebtext-split \
+  wandb.name=train_from_scratch_cond384_MiniLM_$(date +%Y%m%d_%H%M%S) \
+  parameterization=subs \
+  model.length=1024 \
+  model.cond_dim=384 \
+  eval.compute_generative_perplexity=True \
+  sampling.steps=1000 \
+  checkpointing.resume_from_ckpt=False \
+  checkpointing.save_dir=/home/shibaev/diff/mdlm/checkpoints/train_from_scratch_cond/ \
+  loader.global_batch_size=256 \
+  loader.batch_size=32 \
+  loader.eval_batch_size=32 \
+  text_embedder.use_text_embedder=True \
+  text_embedder.model_name=sentence-transformers/all-MiniLM-L6-v2 \
+  eval.generate_samples=False

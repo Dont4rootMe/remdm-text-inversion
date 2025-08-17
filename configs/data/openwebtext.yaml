@@ -1,6 +1,6 @@
 train: openwebtext
 valid: wikitext103
 tokenizer_name_or_path: gpt2
-cache_dir: /share/kuleshov/ssahoo/textdiffusion/data
+cache_dir: /mnt/virtual_ai0001071-01239_SR006-nfs2/afedorov/projects/remdm-text-inversion/cache
 wrap: True
 streaming: False

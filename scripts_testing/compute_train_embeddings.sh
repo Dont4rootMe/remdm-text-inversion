@@ -1,0 +1,10 @@
+CUDA_VISIBLE_DEVICES=1 python compute_train_embeddings.py \
+  data=openwebtext-split \
+  data.wrap=False \
+  model.length=128 \
+  loader.eval_batch_size=256 \
+  text_embedder.use_text_embedder=True \
+  text_embedder.model_name=sentence-transformers/all-MiniLM-L6-v2 \
+  text_embedder.random_projection_dim=null \
+  +embedding_cache_dir=/home/shibaev/diff/mdlm/embedding_cache \
+  seed=42 

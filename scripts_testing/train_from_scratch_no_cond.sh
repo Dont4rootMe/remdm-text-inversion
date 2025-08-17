@@ -1,0 +1,14 @@
+CUDA_VISIBLE_DEVICES=1 python main.py \
+  model=small \
+  data=openwebtext-split \
+  wandb.name=train_from_scratch_no_cond_$(date +%Y%m%d_%H%M%S) \
+  parameterization=subs \
+  model.length=1024 \
+  eval.compute_generative_perplexity=True \
+  sampling.steps=1000 \
+  checkpointing.resume_from_ckpt=False \
+  checkpointing.save_dir=/home/shibaev/diff/mdlm/checkpoints/train_from_scratch_no_cond/ \
+  loader.global_batch_size=512 \
+  loader.batch_size=32 \
+  loader.eval_batch_size=32 \
+  text_embedder.use_text_embedder=False

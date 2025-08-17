@@ -17,14 +17,13 @@ import dataloader
 import models
 import noise_schedule
 import utils
-
+import embeddings
 from tqdm import tqdm
 
 LOG2 = math.log(2)
 
 
 def _sample_categorical(categorical_probs):
-  categorical_probs = categorical_probs.to(torch.float64)
   gumbel_norm = (
     1e-10
     - (torch.rand_like(categorical_probs) + 1e-10).log())
@@ -78,13 +77,33 @@ class Diffusion(L.LightningModule):
     self.config = config
 
     self.tokenizer = tokenizer
-    self.vocab_size = self.tokenizer.vocab_size
+    self.vocab_size = len(self.tokenizer)
     self.sampler = self.config.sampling.predictor
     self.gen_ppl_eval_model_name_or_path = self.config.eval.\
       gen_ppl_eval_model_name_or_path
     self.antithetic_sampling = self.config.training.antithetic_sampling
     self.importance_sampling = self.config.training.importance_sampling
     self.change_of_variables = self.config.training.change_of_variables
+
+    # Choose embedding source based on config
+    self.sample_embeddings_from = getattr(self.config.sampling, 'sample_embeddings_from', 'validation')
+
+    if self.config.text_embedder.use_text_embedder:
+      # Note: TextEmbedder is not an nn.Module to keep its parameters frozen
+      # during training and exclude them from EMA. Device movement is handled
+      # manually in training hooks.
+      self.text_embedder = embeddings.TextEmbedder(
+        model_name=self.config.text_embedder.model_name,
+        random_projection_dim=self.config.text_embedder.random_projection_dim)
+      self.cond_dim = self.text_embedder.cond_dim
+    else:
+      self.text_embedder = None
+      self.cond_dim = None
+
+    # Lazy dataset handles for on-the-fly conditioning
+    self._train_text_dataset = None
+    self._valid_text_dataset = None
+
     if (not hasattr(self.tokenizer, 'mask_token')
         or self.tokenizer.mask_token is None):
       self.mask_index = self.vocab_size
@@ -94,12 +113,13 @@ class Diffusion(L.LightningModule):
     self.parameterization = self.config.parameterization
     if self.config.backbone == 'dit':
       self.backbone = models.dit.DIT(
-        self.config, vocab_size=self.vocab_size)
+        self.config, vocab_size=self.vocab_size, cond_dim=self.cond_dim)
     elif self.config.backbone == 'dimamba':
-      self.backbone = models.dimamba.DiMamba(
-        self.config,
-        vocab_size=self.vocab_size,
-        pad_token_id=self.tokenizer.pad_token_id)
+      # self.backbone = models.dimamba.DiMamba(
+      #   self.config,
+      #   vocab_size=self.vocab_size,
+      #   pad_token_id=self.tokenizer.pad_token_id)
+      raise ValueError('do not use this thing')
     elif self.config.backbone == 'ar':
       self.backbone = models.autoregressive.AR(
         self.config,
@@ -217,9 +237,19 @@ class Diffusion(L.LightningModule):
     else:
       checkpoint['sampler']['random_state'] = None
 
+  def _move_text_embedder_to_device(self):
+    """Move text embedder to the current device."""
+    if self.text_embedder is not None:
+      self.text_embedder.model = self.text_embedder.model.to(self.device)
+      self.text_embedder.device = self.device
+
   def on_train_start(self):
     if self.ema:
       self.ema.move_shadow_params_to_device(self.device)
+    
+    # Move text embedder to correct device
+    self._move_text_embedder_to_device()
+    
     # Adapted from:
     # https://github.com/Dao-AILab/flash-attention/blob/main/training/src/datamodules/language_modeling_hf.py
     distributed = (
@@ -312,11 +342,11 @@ class Diffusion(L.LightningModule):
     assert sigma.ndim == 1, sigma.shape
     return sigma
 
-  def forward(self, x, sigma):
+  def forward(self, x, sigma, condition):
     """Returns log score."""
     sigma = self._process_sigma(sigma)
     with torch.cuda.amp.autocast(dtype=torch.float32):
-      logits = self.backbone(x, sigma)
+      logits = self.backbone(x, sigma, condition)
     
     if self.parameterization == 'subs':
       return self._subs_parameterization(logits=logits,
@@ -407,6 +437,10 @@ class Diffusion(L.LightningModule):
       self.ema.copy_to(itertools.chain(
         self.backbone.parameters(),
         self.noise.parameters()))
+    
+    # Move text embedder to correct device
+    self._move_text_embedder_to_device()
+    
     self.backbone.eval()
     self.noise.eval()
     assert self.valid_metrics.nll.mean_value == 0
@@ -424,7 +458,7 @@ class Diffusion(L.LightningModule):
       samples, text_samples = None, None
       for _ in range(
         self.config.sampling.num_sample_batches):
-        samples = self._sample()
+        samples, _ = self._sample()
         # Decode the samples to be re-tokenized by eval model
         text_samples = self.tokenizer.batch_decode(samples)
         if self.config.eval.compute_generative_perplexity:
@@ -588,11 +622,29 @@ class Diffusion(L.LightningModule):
     xt = torch.where(move_indices, self.mask_index, x)
     return xt
 
-  def _sample_prior(self, *batch_dims):
-    return self.mask_index * torch.ones(
-      * batch_dims, dtype=torch.int64)
-  
-  def _dfm_caching_update(self, x, t, p_x0=None):
+  def _sample_prior(self, *batch_dims, lens=None):
+    """
+    Returns a tensor of shape batch_dims filled with self.mask_index.
+    If lens is provided (should be a 1D array of sequence lengths, one per sample),
+    for each sample in the batch, the first lens[i] tokens are set to self.mask_index,
+    the rest are set to self.tokenizer.pad_token_id.
+    """
+    if lens is None:
+      return self.mask_index * torch.ones(
+        *batch_dims, dtype=torch.int64)
+    else:
+      # lens should be a 1D array or tensor of shape (batch_size,)
+      assert len(batch_dims) == 2 # batch_dims should be (batch_size, seq_len)
+
+      lens = torch.as_tensor(lens, dtype=torch.int64)
+      batch_size = lens.shape[0]
+      seq_len = batch_dims[1]
+      out = torch.full((batch_size, seq_len), self.tokenizer.pad_token_id, dtype=torch.int64, device=lens.device)
+      for i, l in enumerate(lens):
+        out[i, :l] = self.mask_index
+      return out
+
+  def _dfm_caching_update(self, x, t, dt, p_x0=None, condition=None):   
     assert self.config.noise.type == 'loglinear'
     sigma_t, _ = self.noise(t)
     if t.ndim > 1:
@@ -610,7 +662,7 @@ class Diffusion(L.LightningModule):
     move_chance_s = (t - dt)[:, None, None]
     assert move_chance_t.ndim == 3
     if p_x0 is None:
-      log_p_x0 = self.forward(x, sigma_t)
+      log_p_x0 = self.forward(x, sigma_t, condition)
       if self.config.sampling.nucleus_p < 1:
         p_x0 = log_p_x0.exp()
         sorted_probs, sorted_indices = torch.sort(p_x0, descending=True, dim=-1)
@@ -655,7 +707,7 @@ class Diffusion(L.LightningModule):
 
     return p_x0_cache, xs, timestep - dt
 
-  def _ddpm_caching_update(self, x, t, dt, p_x0=None, conf=None):
+  def _ddpm_caching_update(self, x, t, dt, p_x0=None, condition=None, conf=None):    
     assert self.config.noise.type == 'loglinear'
     sigma_t, _ = self.noise(t)
     if t.ndim > 1:
@@ -665,7 +717,7 @@ class Diffusion(L.LightningModule):
     move_chance_s = (t - dt)[:, None, None]
     assert move_chance_t.ndim == 3, move_chance_t.shape
     if p_x0 is None:
-      p_x0 = self.forward(x, sigma_t).exp()
+      p_x0 = self.forward(x, sigma_t, condition).exp()
       if self.config.sampling.nucleus_p < 1:
         sorted_probs, sorted_indices = torch.sort(p_x0, descending=True, dim=-1)
         cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
@@ -787,7 +839,8 @@ class Diffusion(L.LightningModule):
 
     return p_x0_cache, xs, conf
 
-  def _ddpm_update(self, x, t, dt):
+  def _ddpm_update(self, x, t, dt, condition=None):
+    
     sigma_t, _ = self.noise(t)
     sigma_s, _ = self.noise(t - dt)
     if sigma_t.ndim > 1:
@@ -801,7 +854,7 @@ class Diffusion(L.LightningModule):
     move_chance_t = move_chance_t[:, None, None]
     move_chance_s = move_chance_s[:, None, None]
     unet_conditioning = sigma_t
-    log_p_x0 = self.forward(x, unet_conditioning)
+    log_p_x0 = self.forward(x, unet_conditioning, condition)
     assert move_chance_t.ndim == log_p_x0.ndim
     # Technically, this isn't q_xs since there's a division
     # term that is missing. This division term doesn't affect
@@ -813,48 +866,192 @@ class Diffusion(L.LightningModule):
 
     copy_flag = (x != self.mask_index).to(x.dtype)
     return copy_flag * x + (1 - copy_flag) * _x
+  
+  # def _ar_sampler(self, bsz, condition=None):
+  #   # precompute token buffer
+  #   num_pred_tokens = self.config.model.length - 2
+  #   x = torch.zeros(
+  #     (bsz, num_pred_tokens + 2),
+  #     dtype=torch.long,
+  #     device=self.device)
+  #   x[:, 0] = self.tokenizer.bos_token_id
+  #   # precompute noise
+  #   noise = (torch.distributions.Gumbel(0, 1)
+  #            .sample((bsz, num_pred_tokens, self.vocab_size))
+  #            .to(self.device)).to(torch.float64)
+  #   for i in tqdm(range(num_pred_tokens)):
+  #     next_logits = self.forward(x[:, :i + 1], None, condition)[:, -1]
+  #     if self.config.sampling.nucleus_p < 1:
+  #       p_x0 = next_logits.exp()
+  #       sorted_probs, sorted_indices = torch.sort(p_x0, descending=True, dim=-1)
+  #       cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+  #       top_p_mask = cumulative_probs <= self.config.sampling.nucleus_p
+  #       top_p_mask[..., 0] = True
+  #       nucleus_probs = sorted_probs * top_p_mask
+  #       nucleus_probs /= nucleus_probs.sum(dim=-1, keepdim=True)
+  #       p_x0 = torch.zeros_like(p_x0).scatter_(-1, sorted_indices, nucleus_probs)
+  #       next_logits = p_x0.log()
+  #     y = (next_logits + noise[:, i]).argmax(-1)
+  #     x[:, i + 1] = y
+  #   x[:, self.config.model.length - 1] = self.tokenizer.bos_token_id
+  #   return x
 
-  def _ar_sampler(self, bsz):
-    # precompute token buffer
-    num_pred_tokens = self.config.model.length - 2
-    x = torch.zeros(
-      (bsz, num_pred_tokens + 2),
-      dtype=torch.long,
-      device=self.device)
-    x[:, 0] = self.tokenizer.bos_token_id
-    # precompute noise
-    noise = (torch.distributions.Gumbel(0, 1)
-             .sample((bsz, num_pred_tokens, self.vocab_size))
-             .to(self.device)).to(torch.float64)
-    for i in tqdm(range(num_pred_tokens)):
-      next_logits = self.forward(x[:, :i + 1], None)[:, -1]
-      if self.config.sampling.nucleus_p < 1:
-        p_x0 = next_logits.exp()
-        sorted_probs, sorted_indices = torch.sort(p_x0, descending=True, dim=-1)
-        cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
-        top_p_mask = cumulative_probs <= self.config.sampling.nucleus_p
-        top_p_mask[..., 0] = True
-        nucleus_probs = sorted_probs * top_p_mask
-        nucleus_probs /= nucleus_probs.sum(dim=-1, keepdim=True)
-        p_x0 = torch.zeros_like(p_x0).scatter_(-1, sorted_indices, nucleus_probs)
-        next_logits = p_x0.log()
-      y = (next_logits + noise[:, i]).argmax(-1)
-      x[:, i + 1] = y
-    x[:, self.config.model.length - 1] = self.tokenizer.bos_token_id
-    return x
+  def _sample_condition_from_validation_texts(self, batch_size):
+    """Sample texts from validation set and compute embeddings and sequence lengths on-the-fly.
+    Returns: (embeddings_or_none, seq_lens_tensor, reference_texts_list)
+    """
+    # Lazy-load validation dataset
+    if self._valid_text_dataset is None:
+      import dataloader as _mdl_dataloader  # local import to avoid import-time cycles
+      _, valid_loader = _mdl_dataloader.get_dataloaders(
+        self.config, self.tokenizer, skip_train=True, valid_seed=self.config.seed)
+      self._valid_text_dataset = valid_loader.dataset
+
+    dataset = self._valid_text_dataset
+    total = len(dataset)
+    if total == 0:
+      # No data; fall back to null condition
+      cond, seq = self._sample_condition_null(batch_size)
+      return cond, seq, [None] * batch_size
+
+    # Choose random indices
+    indices = torch.randint(low=0, high=total, size=(batch_size,), device='cpu')
+
+    # Gather texts and sequence lengths
+    pad_token_id = getattr(self.tokenizer, 'pad_token_id', None)
+    if pad_token_id is None:
+      pad_token_id = getattr(self.config, 'pad_token_id', 0)
+
+    texts = []
+    lengths = []
+    for idx in indices.tolist():
+      sample = dataset[idx]
+      input_ids = sample['input_ids'] if isinstance(sample, dict) else sample
+      if isinstance(input_ids, torch.Tensor):
+        ids_tensor = input_ids
+      else:
+        ids_tensor = torch.tensor(input_ids, dtype=torch.long)
+      text = self.tokenizer.decode(ids_tensor.tolist(), skip_special_tokens=True)
+      texts.append(text)
+      lengths.append((ids_tensor != pad_token_id).sum().item())
+
+    sampled_seq_lens = torch.tensor(lengths, dtype=torch.int64, device=self.device)
+
+    # Compute embeddings if enabled; otherwise return null conditioning
+    if not self.config.text_embedder.use_text_embedder or self.text_embedder is None:
+      return None, sampled_seq_lens, texts
+
+    # Ensure embedder is on correct device
+    try:
+      self.text_embedder.model = self.text_embedder.model.to(self.device)
+      self.text_embedder.device = self.device
+    except Exception:
+      pass
+
+    with torch.no_grad():
+      sampled_embeddings = self.text_embedder(texts)
+      if not isinstance(sampled_embeddings, torch.Tensor):
+        sampled_embeddings = torch.tensor(sampled_embeddings)
+      sampled_embeddings = sampled_embeddings.to(self.device, dtype=torch.float32)
+
+    return sampled_embeddings, sampled_seq_lens, texts
+
+  def _sample_condition_from_train_texts(self, batch_size):
+    """Sample texts from train set and compute embeddings and sequence lengths on-the-fly.
+    Returns: (embeddings_or_none, seq_lens_tensor, reference_texts_list)
+    """
+    # Lazy-load train dataset
+    if self._train_text_dataset is None:
+      import dataloader as _mdl_dataloader  # local import to avoid import-time cycles
+      train_loader, _ = _mdl_dataloader.get_dataloaders(
+        self.config, self.tokenizer, skip_valid=True)
+      self._train_text_dataset = train_loader.dataset
+
+    dataset = self._train_text_dataset
+    total = len(dataset)
+    if total == 0:
+      # No data; fall back to null condition
+      cond, seq = self._sample_condition_null(batch_size)
+      return cond, seq, [None] * batch_size
+
+    # Choose random indices
+    indices = torch.randint(low=0, high=total, size=(batch_size,), device='cpu')
+
+    # Gather texts and sequence lengths
+    pad_token_id = getattr(self.tokenizer, 'pad_token_id', None)
+    if pad_token_id is None:
+      pad_token_id = getattr(self.config, 'pad_token_id', 0)
+
+    texts = []
+    lengths = []
+    for idx in indices.tolist():
+      sample = dataset[idx]
+      input_ids = sample['input_ids'] if isinstance(sample, dict) else sample
+      if isinstance(input_ids, torch.Tensor):
+        ids_tensor = input_ids
+      else:
+        ids_tensor = torch.tensor(input_ids, dtype=torch.long)
+      text = self.tokenizer.decode(ids_tensor.tolist(), skip_special_tokens=True)
+      texts.append(text)
+      lengths.append((ids_tensor != pad_token_id).sum().item())
+
+    sampled_seq_lens = torch.tensor(lengths, dtype=torch.int64, device=self.device)
+
+    # Compute embeddings if enabled; otherwise return null conditioning
+    if not self.config.text_embedder.use_text_embedder or self.text_embedder is None:
+      return None, sampled_seq_lens, texts
+
+    # Ensure embedder is on correct device
+    try:
+      self.text_embedder.model = self.text_embedder.model.to(self.device)
+      self.text_embedder.device = self.device
+    except Exception:
+      pass
+
+    with torch.no_grad():
+      sampled_embeddings = self.text_embedder(texts)
+      if not isinstance(sampled_embeddings, torch.Tensor):
+        sampled_embeddings = torch.tensor(sampled_embeddings)
+      sampled_embeddings = sampled_embeddings.to(self.device, dtype=torch.float32)
+
+    return sampled_embeddings, sampled_seq_lens, texts
+
+  def _sample_condition_null(self, batch_size):
+    """Return null conditioning (no embeddings) with default sequence lengths."""
+    # Return None for embeddings (no conditioning)
+    sampled_embeddings = None
+    
+    # Use default sequence length (model length) for all samples
+    default_seq_len = self.config.model.length
+    sampled_seq_lens = torch.full((batch_size,), default_seq_len, dtype=torch.int64, device=self.device)
+    
+    return sampled_embeddings, sampled_seq_lens
 
   @torch.no_grad()
   def _sample(self, num_steps=None, eps=1e-5):
     """Generate samples from the model."""
     batch_size_per_gpu = self.config.loader.eval_batch_size
-    if self.parameterization == 'ar':
-      return self._ar_sampler(batch_size_per_gpu)
+    # if self.parameterization == 'ar':
+    #   return self._ar_sampler(batch_size_per_gpu)
     # Lightning auto-casting is not working in this method for some reason
     if num_steps is None:
       num_steps = self.config.sampling.steps
+
+    # sample condition based on config
+    if self.sample_embeddings_from == 'train':
+      condition, seq_lens, reference_texts = self._sample_condition_from_train_texts(batch_size_per_gpu)
+    elif self.sample_embeddings_from == 'validation':
+      condition, seq_lens, reference_texts = self._sample_condition_from_validation_texts(batch_size_per_gpu)
+    elif self.sample_embeddings_from is None:
+      condition, seq_lens = self._sample_condition_null(batch_size_per_gpu)
+      reference_texts = [None] * batch_size_per_gpu
+    else:
+      raise ValueError(f"Invalid sample_embeddings_from: {self.sample_embeddings_from}. Must be 'validation', 'train', or None.")
+
     x = self._sample_prior(
       batch_size_per_gpu,
-      self.config.model.length).to(self.device)
+      self.config.model.length,
+      lens=seq_lens).to(self.device)
     timesteps = torch.linspace(
       1, eps, num_steps + 1, device=self.device)
     dt = (1 - eps) / num_steps
@@ -866,7 +1063,7 @@ class Diffusion(L.LightningModule):
       timestep = 1
       while timestep > dt:
         t = timestep * torch.ones(x.shape[0], 1, device=self.device)
-        p_x0_cache, x_next, timestep = self._dfm_caching_update(x, t, p_x0=p_x0_cache)
+        p_x0_cache, x_next, timestep = self._dfm_caching_update(x, t, p_x0=p_x0_cache, condition=condition)
         x = x_next
       min_t = timestep
     else:
@@ -874,10 +1071,10 @@ class Diffusion(L.LightningModule):
         t = timesteps[i] * torch.ones(
           x.shape[0], 1, device=self.device)
         if self.sampler == 'ddpm':
-          x = self._ddpm_update(x, t, dt)
+          x = self._ddpm_update(x, t, dt, condition=condition)
         elif self.sampler == 'ddpm_cache':
           p_x0_cache, x_next, confident_score = self._ddpm_caching_update(
-            x, t, dt, p_x0=p_x0_cache, conf=confident_score)
+            x, t, dt, p_x0=p_x0_cache, condition=condition, conf=confident_score)
           x = x_next
         else:
           x = self._analytic_update(x, t, dt)
@@ -886,14 +1083,16 @@ class Diffusion(L.LightningModule):
       t = min_t * torch.ones(x.shape[0], 1,
                                      device=self.device)
       if self.sampler == 'analytic':
-        x = self._denoiser_update(x, t)
+        x = self._denoiser_update(x, t, condition)
       else:
         unet_conditioning = self.noise(t)[0]
-        x = self.forward(x, unet_conditioning).argmax(dim=-1)
-    return x
+        x = self.forward(x, unet_conditioning, condition).argmax(dim=-1)
+    return x, reference_texts
 
   def restore_model_and_sample(self, num_steps, eps=1e-5):
-    """Generate samples from the model."""
+    """Generate samples from the model.
+    Returns: (samples_tensor, reference_texts_list)
+    """
     # Lightning auto-casting is not working in this method for some reason
     if self.ema:
       self.ema.store(itertools.chain(
@@ -904,17 +1103,17 @@ class Diffusion(L.LightningModule):
         self.noise.parameters()))
     self.backbone.eval()
     self.noise.eval()
-    samples = self._sample(num_steps=num_steps, eps=eps)
+    samples, reference_texts = self._sample(num_steps=num_steps, eps=eps)
     if self.ema:
       self.ema.restore(itertools.chain(
         self.backbone.parameters(),
         self.noise.parameters()))
     self.backbone.train()
     self.noise.train()
-    return samples
+    return samples, reference_texts
 
-  def get_score(self, x, sigma):
-    model_output = self.forward(x, sigma)
+  def get_score(self, x, sigma, condition=None):
+    model_output = self.forward(x, sigma, condition)
     if self.parameterization == 'subs':
       # score(x, t) = p_t(y) / p_t(x)
       # => log score(x, t) = log p_t(y) - log p_t(x)
@@ -965,18 +1164,18 @@ class Diffusion(L.LightningModule):
     score[..., self.mask_index] += extra_const
     return score
 
-  def _analytic_update(self, x, t, step_size):
+  def _analytic_update(self, x, t, step_size, condition=None):
     curr_sigma, _ = self.noise(t)
     next_sigma, _ = self.noise(t - step_size)
     dsigma = curr_sigma - next_sigma
-    score = self.get_score(x, curr_sigma)
+    score = self.get_score(x, curr_sigma, condition)
     stag_score = self._staggered_score(score, dsigma)
     probs = stag_score * self._transp_transition(x, dsigma)
     return _sample_categorical(probs)
 
-  def _denoiser_update(self, x, t):
+  def _denoiser_update(self, x, t, condition=None):
     sigma, _ = self.noise(t)
-    score = self.get_score(x, sigma)
+    score = self.get_score(x, sigma, condition)
     stag_score = self._staggered_score(score, sigma)
     probs = stag_score * self._transp_transition(x, sigma)
     probs[..., self.mask_index] = 0
@@ -1034,12 +1233,25 @@ class Diffusion(L.LightningModule):
     assert self.config.noise.type == 'loglinear'
     # The above assert is for d3pm parameterization
     unet_conditioning = self.noise(t0)[0][:, None]
-    model_output_t0 = self.forward(x0, unet_conditioning)
+
+    # condition can be extracted from x0
+    condition = self.indices_to_text_embeddings(x0)
+
+    model_output_t0 = self.forward(x0, unet_conditioning, condition)
     return - torch.gather(input=model_output_t0,
                           dim=-1,
                           index=x0[:, :, None]).squeeze(-1)
 
   def _forward_pass_diffusion(self, x0):
+    # condition can be extracted from x0
+    condition = self.indices_to_text_embeddings(x0)
+
+    # Convert x0 tensor to a list of integers and dump it to a file
+    # x0_list = x0.cpu().numpy().tolist()
+    # with open("x0_dump.txt", "w") as f:
+    #     f.write(str(x0_list))
+    # 1 / 0
+
     t = self._sample_t(x0.shape[0], x0.device)
     if self.T > 0:
       t = (t * self.T).to(torch.int)
@@ -1059,7 +1271,7 @@ class Diffusion(L.LightningModule):
       move_chance = 1 - torch.exp(-sigma[:, None])
 
     xt = self.q_xt(x0, move_chance)
-    model_output = self.forward(xt, unet_conditioning)
+    model_output = self.forward(xt, unet_conditioning, condition)
     utils.print_nans(model_output, 'model_output')
 
     if self.parameterization == 'sedd':
@@ -1149,71 +1361,127 @@ class Diffusion(L.LightningModule):
     entropy[masked_indices] += pos_term - neg_term + const
     return entropy
 
-  @torch.no_grad
-  def sample_subs_guidance(
-    self, n_samples, stride_length, num_strides, dt=0.001):
-    ones = torch.ones(n_samples, dtype=self.dtype,
-                      device=self.device)
+  # @torch.no_grad
+  # def sample_subs_guidance(
+  #   self, n_samples, stride_length, num_strides, dt=0.001):
+  #   ones = torch.ones(n_samples, dtype=self.dtype,
+  #                     device=self.device)
 
-    num_steps = int(1 / dt)
-    sampling_steps = 0
-    intermediate_tokens = []
-    target = None
-    for _ in range(num_strides + 1):
-      p_x0_cache = None
-      x = self._sample_prior(
-        n_samples,
-        self.config.model.length).to(self.device)
-      if target is not None:
-        x[:, : -stride_length] = target
-      for i in range(num_steps + 1):
-        p_x0_cache, x_next = self._ddpm_caching_update(
-          x=x, t=(1 - i * dt) * ones, dt=dt, p_x0=p_x0_cache)
-        if (not torch.allclose(x_next, x)
-            or self.time_conditioning):
-          p_x0_cache = None
-          sampling_steps += 1
-        x = x_next
-      x = self.forward(x, 0 * ones).argmax(dim=-1)
-      intermediate_tokens.append(
-        x[:, :stride_length].cpu().numpy())
-      target = x[:, stride_length:]
+  #   num_steps = int(1 / dt)
+  #   sampling_steps = 0
+  #   intermediate_tokens = []
+  #   target = None
+  #   for _ in range(num_strides + 1):
+  #     p_x0_cache = None
+  #     x = self._sample_prior(
+  #       n_samples,
+  #       self.config.model.length).to(self.device)
+  #     if target is not None:
+  #       x[:, : -stride_length] = target
+  #     for i in range(num_steps + 1):
+  #       p_x0_cache, x_next = self._ddpm_caching_update(
+  #         x=x, t=(1 - i * dt) * ones, dt=dt, p_x0=p_x0_cache)
+  #       if (not torch.allclose(x_next, x)
+  #           or self.time_conditioning):
+  #         p_x0_cache = None
+  #         sampling_steps += 1
+  #       x = x_next
+  #     x = self.forward(x, 0 * ones).argmax(dim=-1)
+  #     intermediate_tokens.append(
+  #       x[:, :stride_length].cpu().numpy())
+  #     target = x[:, stride_length:]
     
-    intermediate_tokens.append(target.cpu().numpy())
-    intermediate_text_samples = []
-    sequence_lengths = ((
-      np.concatenate(intermediate_tokens, axis=1)[:, 1:]
-      == self.tokenizer.eos_token_id).cumsum(-1) == 0).sum(-1)
-    for i in range(2, len(intermediate_tokens) + 1):
-      intermediate_text_samples.append(
-        self.tokenizer.batch_decode(
-          np.concatenate(intermediate_tokens[:i], axis=1)))
-    return (sampling_steps, intermediate_text_samples,
-            sequence_lengths)
+  #   intermediate_tokens.append(target.cpu().numpy())
+  #   intermediate_text_samples = []
+  #   sequence_lengths = ((
+  #     np.concatenate(intermediate_tokens, axis=1)[:, 1:]
+  #     == self.tokenizer.eos_token_id).cumsum(-1) == 0).sum(-1)
+  #   for i in range(2, len(intermediate_tokens) + 1):
+  #     intermediate_text_samples.append(
+  #       self.tokenizer.batch_decode(
+  #         np.concatenate(intermediate_tokens[:i], axis=1)))
+  #   return (sampling_steps, intermediate_text_samples,
+  #           sequence_lengths)
 
-  def restore_model_and_semi_ar_sample(
-      self, stride_length, num_strides, dt=0.001):
-    """Generate samples from the model."""
-    # Lightning auto-casting is not working in this method for some reason
-    if self.ema:
-      self.ema.store(itertools.chain(
-        self.backbone.parameters(),
-        self.noise.parameters()))
-      self.ema.copy_to(itertools.chain(
-        self.backbone.parameters(),
-        self.noise.parameters()))
-    self.backbone.eval()
-    self.noise.eval()
-    (sampling_steps, samples,
-     sequence_lengths) = self.sample_subs_guidance(
-      n_samples=self.config.loader.eval_batch_size,
-      stride_length=stride_length,
-      num_strides=num_strides, 
-      dt=dt)
-    if self.ema:
-      self.ema.restore(itertools.chain(
-        self.backbone.parameters(),
-        self.noise.parameters()))
-    self.backbone.train()
-    self.noise.train()
-    return sampling_steps, samples, sequence_lengths
+  # def restore_model_and_semi_ar_sample(
+  #     self, stride_length, num_strides, dt=0.001):
+  #   """Generate samples from the model."""
+  #   # Lightning auto-casting is not working in this method for some reason
+  #   if self.ema:
+  #     self.ema.store(itertools.chain(
+  #       self.backbone.parameters(),
+  #       self.noise.parameters()))
+  #     self.ema.copy_to(itertools.chain(
+  #       self.backbone.parameters(),
+  #       self.noise.parameters()))
+  #   self.backbone.eval()
+  #   self.noise.eval()
+  #   (sampling_steps, samples,
+  #    sequence_lengths) = self.sample_subs_guidance(
+  #     n_samples=self.config.loader.eval_batch_size,
+  #     stride_length=stride_length,
+  #     num_strides=num_strides, 
+  #     dt=dt)
+  #   if self.ema:
+  #     self.ema.restore(itertools.chain(
+  #       self.backbone.parameters(),
+  #       self.noise.parameters()))
+  #   self.backbone.train()
+  #   self.noise.train()
+  #   return sampling_steps, samples, sequence_lengths
+
+  def indices_to_text_embeddings(self, indices):
+    """Convert batch of token indices to text embeddings.
+    
+    Args:
+        indices: torch.Tensor of shape (batch_size, sequence_length)
+                containing token indices
+    
+    Returns:
+        torch.Tensor: Text embeddings from the text embedder
+    """
+    import os
+
+    if self.text_embedder is None:
+      return None
+
+    # Convert indices to text
+    text_samples = self.tokenizer.batch_decode(indices, skip_special_tokens=True)
+
+    # Logging: write the decoded texts to a file
+    log_dir = "./embedding_logs"
+    os.makedirs(log_dir, exist_ok=True)
+    text_log_path = os.path.join(log_dir, "texts.log")
+    with open(text_log_path, "a", encoding="utf-8") as f:
+      for text, tokenized_text in zip(text_samples, indices):
+        f.write(text.replace("\n", "\\n") + "\n")
+        f.write(str(tokenized_text.tolist()) + "\n")
+        f.write("=" * 100 + "\n")
+
+    # Get text embeddings
+    text_embeddings = self.text_embedder(text_samples)
+
+    # During training, optionally add Gaussian noise to condition embeddings
+    if (isinstance(text_embeddings, torch.Tensor)
+        and self.config.text_embedder.noise > 0.0
+        and self.training):
+      noise_std = float(self.config.text_embedder.noise)
+      text_embeddings = text_embeddings + noise_std * torch.randn_like(text_embeddings)
+
+    # Logging: write the embeddings to a file
+    emb_log_path = os.path.join(log_dir, "embeddings.log")
+    with open(emb_log_path, "a", encoding="utf-8") as f:
+      if isinstance(text_embeddings, torch.Tensor):
+        emb_np = text_embeddings.detach().cpu().to(torch.float32).numpy()
+        for emb in emb_np:
+          f.write(" ".join([f"{x:.6f}" for x in emb.flatten()]) + "\n")
+      else:
+        # If not a tensor, just str() it
+        f.write(str(text_embeddings) + "\n")      
+      f.write("=" * 100 + "\n")
+
+    # Ensure embeddings are on the same device as indices (safety check)
+    if isinstance(text_embeddings, torch.Tensor):
+      text_embeddings = text_embeddings.to(indices.device)
+
+    return text_embeddings

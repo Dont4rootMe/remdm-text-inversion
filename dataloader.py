@@ -318,7 +318,7 @@ def get_dataset(
   if mode == 'train' and crop_train:
     # double block size for sub-sampling
     block_size *= 2
-  
+
   if dataset_name == 'wikitext103':
     dataset = datasets.load_dataset(
       'wikitext',
@@ -516,6 +516,9 @@ def get_tokenizer(config):
         'Tokenizer must have a eos_token '
         f'or sep_token: {tokenizer}')
     tokenizer.eos_token = tokenizer.sep_token
+
+  if tokenizer.mask_token is None:
+    tokenizer.add_special_tokens({'mask_token': '[MASK]'})
   if tokenizer.pad_token is None:
     tokenizer.add_special_tokens({'pad_token': '[PAD]'})
 

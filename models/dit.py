@@ -212,7 +212,7 @@ class LabelEmbedder(nn.Module):
 
 
 class DDiTBlock(nn.Module):
-  def __init__(self, dim, n_heads, cond_dim, mlp_ratio=4, dropout=0.1):
+  def __init__(self, dim, n_heads, cond_dim, cond_dim_embedding, mlp_ratio=4, dropout=0.1):
     super().__init__()
     self.n_heads = n_heads
 
@@ -229,9 +229,13 @@ class DDiTBlock(nn.Module):
     self.dropout2 = nn.Dropout(dropout)
     self.dropout = dropout
 
+    # Sigma conditioning (timestep)
     self.adaLN_modulation = nn.Linear(cond_dim, 6 * dim, bias=True)
     self.adaLN_modulation.weight.data.zero_()
     self.adaLN_modulation.bias.data.zero_()
+    
+    # Condition embedding conditioning
+    self.cond_embedding_modulation = nn.Linear(cond_dim_embedding, 6 * dim, bias=True)
 
 
   def _get_bias_dropout_scale(self):
@@ -241,13 +245,26 @@ class DDiTBlock(nn.Module):
       return bias_dropout_add_scale_fused_inference
 
 
-  def forward(self, x, rotary_cos_sin, c, seqlens=None):
+  def forward(self, x, rotary_cos_sin, c, cond, seqlens=None):
     batch_size, seq_len = x.shape[0], x.shape[1]
 
     bias_dropout_scale_fn = self._get_bias_dropout_scale()
 
-    (shift_msa, scale_msa, gate_msa, shift_mlp,
-     scale_mlp, gate_mlp) = self.adaLN_modulation(c)[:, None].chunk(6, dim=2)
+    # Process sigma conditioning
+    (shift_msa_sigma, scale_msa_sigma, gate_msa_sigma, shift_mlp_sigma,
+     scale_mlp_sigma, gate_mlp_sigma) = self.adaLN_modulation(c)[:, None].chunk(6, dim=2)
+    
+    # Process condition embedding conditioning
+    (shift_msa_cond, scale_msa_cond, gate_msa_cond, shift_mlp_cond,
+     scale_mlp_cond, gate_mlp_cond) = self.cond_embedding_modulation(cond)[:, None].chunk(6, dim=2)
+    
+    # Combine conditioning parameters
+    shift_msa = shift_msa_sigma + shift_msa_cond
+    scale_msa = scale_msa_sigma + scale_msa_cond
+    gate_msa = gate_msa_sigma + gate_msa_cond
+    shift_mlp = shift_mlp_sigma + shift_mlp_cond
+    scale_mlp = scale_mlp_sigma + scale_mlp_cond
+    gate_mlp = gate_mlp_sigma + gate_mlp_cond
 
     # attention operation
     x_skip = x
@@ -292,37 +309,70 @@ class DDiTBlock(nn.Module):
 class EmbeddingLayer(nn.Module):
   def __init__(self, dim, vocab_dim):
     super().__init__()
-    self.embedding = nn.Parameter(torch.empty((vocab_dim, dim)))
-    torch.nn.init.kaiming_uniform_(self.embedding, a=math.sqrt(5))
+    self.dim = dim
+    self.vocab_dim = vocab_dim
+    # Main embeddings parameter, possibly loaded from checkpoint (vocab_dim-1)
+    self.embeddings = nn.Parameter(torch.empty((vocab_dim - 1, dim)))
+    torch.nn.init.kaiming_uniform_(self.embeddings, a=math.sqrt(5))
+    # New embedding for the last token
+    self.new_embedding = nn.Parameter(torch.empty((1, dim)))
+    torch.nn.init.kaiming_uniform_(self.new_embedding, a=math.sqrt(5))
 
   def forward(self, x):
-    return self.embedding[x]
+    # If all indices are < vocab_dim-1, just use embeddings
+    if torch.all(x < self.vocab_dim - 1):
+      return self.embeddings[x]
+    # Otherwise, need to handle the new embedding
+    # Create a full embedding matrix on the fly
+    full_embedding = torch.cat([self.embeddings, self.new_embedding], dim=0)
+    return full_embedding[x]
 
 
 class DDitFinalLayer(nn.Module):
-  def __init__(self, hidden_size, out_channels, cond_dim):
+  def __init__(self, hidden_size, out_channels, cond_dim, cond_dim_embedding):
     super().__init__()
     self.norm_final = LayerNorm(hidden_size)
-    self.linear = nn.Linear(hidden_size, out_channels)
+    # As before: main projection for all but the last token
+    self.linear = nn.Linear(hidden_size, out_channels - 1)
     self.linear.weight.data.zero_()
     self.linear.bias.data.zero_()
+    # One more projection for the extra token
+    self.linear_extra = nn.Linear(hidden_size, 1)
+    self.linear_extra.weight.data.zero_()
+    self.linear_extra.bias.data.zero_()
 
+    # Sigma conditioning (timestep)
     self.adaLN_modulation = nn.Linear(cond_dim,
                                       2 * hidden_size,
                                       bias=True)
     self.adaLN_modulation.weight.data.zero_()
     self.adaLN_modulation.bias.data.zero_()
+    
+    # Condition embedding conditioning
+    self.cond_embedding_modulation = nn.Linear(cond_dim_embedding,
+                                               2 * hidden_size,
+                                               bias=True)
 
-
-  def forward(self, x, c):
-    shift, scale = self.adaLN_modulation(c)[:, None].chunk(2, dim=2)
-    x = modulate_fused(self.norm_final(x), shift, scale)
-    x = self.linear(x)
-    return x
+  def forward(self, x, c, cond):
+    # Process sigma conditioning
+    shift_sigma, scale_sigma = self.adaLN_modulation(c)[:, None].chunk(2, dim=2)
+    
+    # Process condition embedding conditioning
+    shift_cond, scale_cond = self.cond_embedding_modulation(cond)[:, None].chunk(2, dim=2)
+    
+    # Combine conditioning parameters
+    shift = shift_sigma + shift_cond
+    scale = scale_sigma + scale_cond
+    
+    x_mod = modulate_fused(self.norm_final(x), shift, scale)
+    x_main = self.linear(x_mod)  # (..., out_channels - 1)
+    x_extra = self.linear_extra(x_mod)  # (..., 1)
+    x_out = torch.cat([x_main, x_extra], dim=-1)
+    return x_out
 
 
 class DIT(nn.Module, huggingface_hub.PyTorchModelHubMixin):
-  def __init__(self, config, vocab_size: int):
+  def __init__(self, config, vocab_size: int, cond_dim: int = None):
     super().__init__()
     if type(config) == dict:
       config = omegaconf.OmegaConf.create(config)
@@ -333,6 +383,10 @@ class DIT(nn.Module, huggingface_hub.PyTorchModelHubMixin):
     self.vocab_embed = EmbeddingLayer(config.model.hidden_size,
                                       vocab_size)
     self.sigma_map = TimestepEmbedder(config.model.cond_dim)
+    if cond_dim is not None:
+      self.cond_embed = nn.Linear(cond_dim, config.model.cond_dim_embedding)
+    else:
+      self.cond_embed = None
     self.rotary_emb = Rotary(
       config.model.hidden_size // config.model.n_heads)
 
@@ -341,13 +395,15 @@ class DIT(nn.Module, huggingface_hub.PyTorchModelHubMixin):
       blocks.append(DDiTBlock(config.model.hidden_size,
                               config.model.n_heads,
                               config.model.cond_dim,
+                              config.model.cond_dim_embedding,
                               dropout=config.model.dropout))
     self.blocks = nn.ModuleList(blocks)
 
     self.output_layer = DDitFinalLayer(
       config.model.hidden_size,
       vocab_size,
-      config.model.cond_dim)
+      config.model.cond_dim,
+      config.model.cond_dim_embedding)
     self.scale_by_sigma = config.model.scale_by_sigma
 
   def _get_bias_dropout_scale(self):
@@ -356,15 +412,27 @@ class DIT(nn.Module, huggingface_hub.PyTorchModelHubMixin):
     else:
       return  bias_dropout_add_scale_fused_inference
 
-  def forward(self, indices, sigma):
+  def forward(self, indices, sigma, condition):
     x = self.vocab_embed(indices)
     c = F.silu(self.sigma_map(sigma))
 
+    # If unconditional (no cond_embed or no condition), use zeros
+    if self.cond_embed is None or condition is None:
+      cond = torch.zeros((x.shape[0], self.config.model.cond_dim_embedding), device=x.device, dtype=x.dtype)
+    else:
+      cond = F.silu(self.cond_embed(condition))
+      # Apply condition dropout during training
+      if self.training and self.config.text_embedder.cond_dropout > 0:
+        batch_size = cond.shape[0]
+        dropout_mask = torch.rand(batch_size, 1, device=cond.device) >= self.config.text_embedder.cond_dropout
+        cond = cond * dropout_mask.float()
+    
     rotary_cos_sin = self.rotary_emb(x)
 
     with torch.cuda.amp.autocast(dtype=torch.bfloat16):
       for i in range(len(self.blocks)):
-        x = self.blocks[i](x, rotary_cos_sin, c, seqlens=None)
-      x = self.output_layer(x, c)
+        # x += lin(cond)
+        x = self.blocks[i](x, rotary_cos_sin, c, cond, seqlens=None)
+      x = self.output_layer(x, c, cond)
 
     return x
