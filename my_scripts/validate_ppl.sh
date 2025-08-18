@@ -5,23 +5,24 @@ export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export WANDB_API_KEY='165399575df39ca6bb057e11a89c4b2220b265b7'
 export PYTHONPATH="/mnt/virtual_ai0001071-01239_SR006-nfs2/afedorov/projects/remdm-text-inversion"
 
-global_batch_size=80 # 360
-num_sample_batches=1 # 30
+global_batch_size=320 # 360
+num_sample_batches=20 # 30
 
 mkdir -p results
 
 # ==========================================
 #     - check cap ReMDM implementation -
 # ==========================================
-# python main.py \
-#     mode=ppl_eval \
-#     loader.global_batch_size=$global_batch_size \
-#     sampling.sampler="remdm-cap" \
-#     sampling.nucleus_p=0.9 \
-#     sampling.eta=0.008 \
-#     sampling.num_sample_batches=$num_sample_batches \
-#     hydra.run.dir="${PWD}/outputs/openwebtext/remdm-cap" \
-# > results/ppl/remdm-cap_output.txt
+python main.py \
+    mode=ppl_eval \
+    loader.global_batch_size=$global_batch_size \
+    sampling.sampler="remdm-cap" \
+    sampling.nucleus_p=0.9 \
+    sampling.eta=0.008 \
+    sampling.num_sample_batches=$num_sample_batches \
+    hydra.run.dir="${PWD}/outputs/openwebtext/remdm-cap" \
+> results/ppl/remdm-cap_output.txt
+
 
 # ==========================================
 #    - check conf ReMDM implementation -
@@ -35,31 +36,33 @@ python main.py \
     hydra.run.dir="${PWD}/outputs/openwebtext/remdm-conf" \
 > results/ppl/remdm-conf_output.txt
 
-# # ==========================================
-# #    - check loop ReMDM implementation -
-# # ==========================================
-# python main.py \
-#     mode=ppl_eval \
-#     loader.global_batch_size=$global_batch_size \
-#     sampling.sampler="remdm-loop" \
-#     sampling.nucleus_p=0.9 \
-#     sampling.eta=0.008 \
-#     sampling.t_on=0.55 \
-#     sampling.t_off=0.05 \
-#     sampling.alpha_on=0.9 \
-#     sampling.num_sample_batches=$num_sample_batches \
-#     hydra.run.dir="${PWD}/outputs/openwebtext/remdm-loop" \
-# > results/ppl/remdm-loop_output.txt
 
 # ==========================================
 #   - check recale ReMDM implementation -
 # ==========================================
-# python main.py \
-#     mode=ppl_eval \
-#     loader.global_batch_size=$global_batch_size \
-#     sampling.sampler="remdm-rescale" \
-#     sampling.nucleus_p=0.9 \
-#     sampling.eta=0.015 \
-#     sampling.num_sample_batches=$num_sample_batches \
-#     hydra.run.dir="${PWD}/outputs/openwebtext/remdm-rescale" \
-# > results/ppl/remdm-rescale_output.txt
+python main.py \
+    mode=ppl_eval \
+    loader.global_batch_size=$global_batch_size \
+    sampling.sampler="remdm-rescale" \
+    sampling.nucleus_p=0.9 \
+    sampling.eta=0.015 \
+    sampling.num_sample_batches=$num_sample_batches \
+    hydra.run.dir="${PWD}/outputs/openwebtext/remdm-rescale" \
+> results/ppl/remdm-rescale_output.txt
+
+
+# ==========================================
+#    - check loop ReMDM implementation -
+# ==========================================
+python main.py \
+    mode=ppl_eval \
+    loader.global_batch_size=$global_batch_size \
+    sampling.sampler="remdm-loop" \
+    sampling.nucleus_p=0.9 \
+    sampling.eta=0.008 \
+    sampling.t_on=0.55 \
+    sampling.t_off=0.05 \
+    sampling.alpha_on=0.9 \
+    sampling.num_sample_batches=$num_sample_batches \
+    hydra.run.dir="${PWD}/outputs/openwebtext/remdm-loop" \
+> results/ppl/remdm-loop_output.txt

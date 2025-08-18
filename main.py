@@ -154,7 +154,7 @@ def generate_samples(config, logger, tokenizer):
   all_text_samples = []
   all_reference_texts = []
   
-  for _ in tqdm(range(config.sampling.num_sample_batches)):
+  for _ in tqdm(range(config.sampling.num_sample_batches), desc='Sampling batches'):
     if config.sampling.semi_ar:
       _, intermediate_samples, _ = model.restore_model_and_semi_ar_sample(
         stride_length=stride_length,
